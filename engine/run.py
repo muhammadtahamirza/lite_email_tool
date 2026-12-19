@@ -220,8 +220,6 @@ def cmd_followup(limit=None, dry_run=False):
 
 		fields = _build_merge_fields(contact)
 		body = _render(template.body, fields)
-		first_name = mailbox.from_name
-		body = f"{body}\n\nBest,\n{first_name}"
 
 		first_log = session.exec(
 			select(SendLog).where(SendLog.contact_id == contact.id, SendLog.follow_up_number == 1)
@@ -334,9 +332,6 @@ def cmd_send(limit=None, dry_run=False):
 		subject = _render(template.subject, fields)
 		body = _render(template.body, fields)
 
-		# Extract the first name from the mailbox and append the signature
-		first_name = mailbox.from_name
-		body = f"{body}\n\nBest,\n{first_name}"
 
 
 		if dry_run:

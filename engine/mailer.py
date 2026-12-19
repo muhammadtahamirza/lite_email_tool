@@ -15,7 +15,8 @@ def get_provider_settings(provider: str):
             "SMTP_PORT": 465,
             "IMAP_HOST": "imap.gmail.com",
             "IMAP_PORT": 993,
-            "SENT_FOLDER": '"[Gmail]/Sent Mail"'
+            "SENT_FOLDER": '"[Gmail]/Sent Mail"',
+            "DRAFTS_FOLDER": '"[Gmail]/Drafts"',
         }
     else:
         return {
@@ -23,8 +24,10 @@ def get_provider_settings(provider: str):
             "SMTP_PORT": int(os.getenv("SPACEMAIL_SMTP_PORT", "465")),
             "IMAP_HOST": os.getenv("SPACEMAIL_IMAP_HOST", "mail.spacemail.com"),
             "IMAP_PORT": int(os.getenv("SPACEMAIL_IMAP_PORT", "993")),
-            "SENT_FOLDER": os.getenv("SENT_FOLDER", "Sent")
+            "SENT_FOLDER": os.getenv("SENT_FOLDER", "Sent"),
+            "DRAFTS_FOLDER": os.getenv("DRAFTS_FOLDER", "Drafts"),
         }
+
 
 MIN_DELAY_SECONDS = int(os.getenv("MIN_DELAY_SECONDS", "20"))
 MAX_DELAY_SECONDS = int(os.getenv("MAX_DELAY_SECONDS", "50"))
@@ -89,6 +92,10 @@ def send_email(email_address, password, from_name, to_email, subject, body,
 
     raw_message = msg.as_bytes()
 
+    if provider == "gmail":
+        _append_to_drafts(email_address, password, raw_message, provider)
+        return msg_id
+
     try:
         with smtplib.SMTP_SSL(settings["SMTP_HOST"], settings["SMTP_PORT"], timeout=15) as server:
             server.login(email_address, password)
@@ -111,6 +118,20 @@ def send_email(email_address, password, from_name, to_email, subject, body,
     _append_to_sent(email_address, password, raw_message, provider)
     return msg_id
 
+def _append_to_drafts(email_address, password, raw_message, provider="gmail"):
+    settings = get_provider_settings(provider)
+    try:
+        imap = imaplib.IMAP4_SSL(settings["IMAP_HOST"], settings["IMAP_PORT"])
+        imap.login(email_address, password)
+        imap.append(
+            settings["DRAFTS_FOLDER"],
+            "\\Draft",
+            imaplib.Time2Internaldate(time.time()),
+            raw_message,
+        )
+        imap.logout()
+    except Exception as e:
+        raise TransientSendError(f"Could not save draft in '{settings['DRAFTS_FOLDER']}' for {email_address}: {e}")
 
 def _append_to_sent(email_address, password, raw_message, provider="spacemail"):
     settings = get_provider_settings(provider)
