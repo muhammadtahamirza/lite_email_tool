@@ -54,6 +54,12 @@ class MailboxIn(BaseModel):
     campaign_id: Optional[int] = None
 
 
+class MailboxUpdate(BaseModel):
+    from_name: Optional[str] = None
+    active: Optional[bool] = None
+    campaign_id: Optional[int] = None
+
+
 class TemplateIn(BaseModel):
     name: str
     kind: str  # "first_touch" or "followup"
@@ -115,6 +121,22 @@ def delete_campaign(campaign_id: int):
     if not campaign:
         session.close()
         raise HTTPException(status_code=404, detail="Campaign not found")
+
+    mailboxes = session.exec(select(Mailbox).where(Mailbox.campaign_id == campaign_id)).all()
+    for m in mailboxes:
+        m.campaign_id = None
+        session.add(m)
+
+    templates = session.exec(select(Template).where(Template.campaign_id == campaign_id)).all()
+    for t in templates:
+        t.campaign_id = None
+        session.add(t)
+
+    contacts = session.exec(select(Contact).where(Contact.campaign_id == campaign_id)).all()
+    for c in contacts:
+        c.campaign_id = None
+        session.add(c)
+
     session.delete(campaign)
     session.commit()
     session.close()
@@ -166,6 +188,22 @@ def list_mailboxes():
     ]
 
 
+@app.put("/api/mailboxes/{mailbox_id}", dependencies=[Depends(require_auth)])
+def update_mailbox(mailbox_id: int, payload: MailboxUpdate):
+    session = get_session()
+    mailbox = session.get(Mailbox, mailbox_id)
+    if not mailbox:
+        session.close()
+        raise HTTPException(status_code=404, detail="Mailbox not found")
+    for key, value in payload.dict(exclude_unset=True).items():
+        setattr(mailbox, key, value)
+    session.add(mailbox)
+    session.commit()
+    session.refresh(mailbox)
+    session.close()
+    return mailbox
+
+
 @app.delete("/api/mailboxes/{mailbox_id}", dependencies=[Depends(require_auth)])
 def delete_mailbox(mailbox_id: int):
     session = get_session()
@@ -173,6 +211,13 @@ def delete_mailbox(mailbox_id: int):
     if not mailbox:
         session.close()
         raise HTTPException(status_code=404, detail="Mailbox not found")
+
+    # Detach foreign key references from send_log while preserving historical logs
+    logs = session.exec(select(SendLog).where(SendLog.mailbox_id == mailbox_id)).all()
+    for log in logs:
+        log.mailbox_id = None
+        session.add(log)
+
     session.delete(mailbox)
     session.commit()
     session.close()
@@ -225,6 +270,18 @@ def delete_template(template_id: int):
     if not template:
         session.close()
         raise HTTPException(status_code=404, detail="Template not found")
+
+    # Detach foreign key references from send_log and contacts
+    logs = session.exec(select(SendLog).where(SendLog.template_id == template_id)).all()
+    for log in logs:
+        log.template_id = None
+        session.add(log)
+
+    contacts = session.exec(select(Contact).where(Contact.first_touch_template_id == template_id)).all()
+    for c in contacts:
+        c.first_touch_template_id = None
+        session.add(c)
+
     session.delete(template)
     session.commit()
     session.close()

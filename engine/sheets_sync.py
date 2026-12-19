@@ -53,7 +53,11 @@ def _get_worksheet(sheet_id: str, tab_name: str):
     creds = Credentials.from_service_account_info(info, scopes=SCOPES)
     client = gspread.authorize(creds)
     sh = client.open_by_key(sheet_id)
-    return sh.worksheet(tab_name)
+    try:
+        return sh.worksheet(tab_name)
+    except gspread.exceptions.WorksheetNotFound:
+        available = [w.title for w in sh.worksheets()]
+        raise RuntimeError(f"Tab '{tab_name}' not found in Google Sheet. Available tabs: {available}")
 
 
 def pull_leads(campaign) -> int:
@@ -62,10 +66,15 @@ def pull_leads(campaign) -> int:
     (matched by email) are always skipped, never duplicated or overwritten."""
 
     sheet_id = campaign.google_sheet_id or os.getenv("GOOGLE_SHEET_ID")
+    if not sheet_id:
+        return 0
     tab_name = campaign.google_sheet_tab or "Sheet1"
 
     ws = _get_worksheet(sheet_id, tab_name)
-    records = ws.get_all_records()  # list of dicts, keyed by header row
+    records = ws.get_all_records(
+    expected_headers=["business_name", "contact_email", "publisher",
+                      "message_no_sent", "replied"]
+)  # list of dicts, keyed by header row
 
     session = get_session()
     # Filter existing emails only for this campaign? Or globally?
@@ -113,6 +122,8 @@ def push_status(campaign) -> int:
     """Writes message_no_sent + replied back to matching rows (by email),
     and colors the replied cell green (replied) or yellow (sent, waiting)."""
     sheet_id = campaign.google_sheet_id or os.getenv("GOOGLE_SHEET_ID")
+    if not sheet_id:
+        return 0
     tab_name = campaign.google_sheet_tab or "Sheet1"
 
     ws = _get_worksheet(sheet_id, tab_name)

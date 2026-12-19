@@ -1,6 +1,6 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
-sqlmodel>=0.0.16
+sqlmodel>=0.0.16,<0.0.45
 psycopg2-binary>=2.9
 psycopg[binary]>=3.1
 cryptography>=42.0

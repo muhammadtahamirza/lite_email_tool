@@ -48,18 +48,21 @@ def cmd_push_status():
 			print(f"Google Sheets status push failed for campaign '{c.name}' (continuing anyway): {e}")
 
 
+
+
+
 def _render(text, fields):
 	def match_handler(match):
 		tag_content = match.group(1)
 
 		if "|" in tag_content:
 			key, fallback = tag_content.split("|", 1)
+			fallback = re.sub(r'^\s*fallback\s*:\s*', '', fallback, flags=re.IGNORECASE)
+			fallback = fallback.strip().strip('"\'')
 		else:
 			key, fallback = tag_content, ""
 
 		key = key.strip()
-		fallback = fallback.strip()
-
 		val = fields.get(key)
 
 		if val is not None and str(val).strip() != "":
@@ -68,7 +71,6 @@ def _render(text, fields):
 		return fallback
 
 	return re.sub(r'\{\{(.*?)\}\}', match_handler, text)
-
 
 def _build_merge_fields(contact: Contact):
 	fields = {"business_name": contact.business_name}
@@ -95,17 +97,29 @@ def _sent_today_count(session):
 	return len(session.exec(select(SendLog).where(SendLog.date_sent >= today_start)).all())
 
 
-def _followup_templates(session):
-	"""Ordered list of active follow-up templates, by step_order."""
+def _followup_templates(session, campaign_id=None):
+	"""Ordered list of active follow-up templates for a specific campaign, by step_order."""
+	if campaign_id:
+		templates = session.exec(
+			select(Template).where(Template.kind == "followup", Template.active == True, Template.campaign_id == campaign_id)
+		).all()
+		if templates:
+			return sorted(templates, key=lambda t: t.step_order or 0)
 	templates = session.exec(
-		select(Template).where(Template.kind == "followup", Template.active == True)
+		select(Template).where(Template.kind == "followup", Template.active == True, Template.campaign_id == None)
 	).all()
 	return sorted(templates, key=lambda t: t.step_order or 0)
 
 
-def _first_touch_templates(session):
+def _first_touch_templates(session, campaign_id=None):
+	if campaign_id:
+		templates = session.exec(
+			select(Template).where(Template.kind == "first_touch", Template.active == True, Template.campaign_id == campaign_id)
+		).all()
+		if templates:
+			return templates
 	return session.exec(
-		select(Template).where(Template.kind == "first_touch", Template.active == True)
+		select(Template).where(Template.kind == "first_touch", Template.active == True, Template.campaign_id == None)
 	).all()
 
 
@@ -158,8 +172,8 @@ def cmd_followup(limit=None, dry_run=False):
 		print("No verified/active mailboxes configured.")
 		return
 
-	followup_templates = _followup_templates(session)
-	if not followup_templates:
+	has_any_followup = session.exec(select(Template).where(Template.kind == "followup", Template.active == True)).first()
+	if not has_any_followup:
 		print("No active follow-up templates configured — nothing to send.")
 		return
 
@@ -187,6 +201,10 @@ def cmd_followup(limit=None, dry_run=False):
 		).first()
 		if not latest or latest.replied or latest.bounced:
 			continue  # never contacted yet, already replied, or a dead address — skip
+
+		followup_templates = _followup_templates(session, contact.campaign_id)
+		if not followup_templates:
+			continue
 
 		step_index = latest.follow_up_number - 1
 		if step_index >= len(followup_templates):
@@ -269,8 +287,8 @@ def cmd_send(limit=None, dry_run=False):
 		print("No verified/active mailboxes configured.")
 		return
 
-	first_touch_templates = _first_touch_templates(session)
-	if not first_touch_templates:
+	has_any_first_touch = session.exec(select(Template).where(Template.kind == "first_touch", Template.active == True)).first()
+	if not has_any_first_touch:
 		print("No active first-touch templates configured — nothing to send.")
 		return
 
@@ -296,11 +314,15 @@ def cmd_send(limit=None, dry_run=False):
 			break
 
 		# Auto-rotate: if the contact wasn't assigned a specific template,
-		# round-robin across active first-touch templates for even test groups.
+		# round-robin across active first-touch templates for their campaign.
 		if contact.first_touch_template_id:
 			template = session.get(Template, contact.first_touch_template_id)
 		else:
-			template = first_touch_templates[i % len(first_touch_templates)]
+			campaign_templates = _first_touch_templates(session, contact.campaign_id)
+			if not campaign_templates:
+				print(f"  SKIP {contact.contact_email}: no active first-touch template for campaign {contact.campaign_id}")
+				continue
+			template = campaign_templates[i % len(campaign_templates)]
 
 		if not template:
 			print(f"  SKIP {contact.contact_email}: no valid template resolved")

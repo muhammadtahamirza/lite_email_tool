@@ -8,7 +8,7 @@ engine reads.
 from datetime import datetime
 from shared.utils import utcnow
 from typing import Optional, List
-from sqlmodel import SQLModel, Field, Column, JSON
+from sqlmodel import SQLModel, Field, Column, JSON, DateTime
 
 
 class Campaign(SQLModel, table=True):
@@ -19,7 +19,7 @@ class Campaign(SQLModel, table=True):
     google_sheet_id: str = ""
     google_sheet_tab: str = "Sheet1"
     active: bool = True
-    created_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class Mailbox(SQLModel, table=True):
@@ -33,7 +33,7 @@ class Mailbox(SQLModel, table=True):
     campaign_id: Optional[int] = Field(default=None, foreign_key="campaigns.id")
     verified: bool = False
     active: bool = True  # can be toggled off without deleting (e.g. temporarily pause a mailbox)
-    created_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class Template(SQLModel, table=True):
@@ -53,7 +53,7 @@ class Template(SQLModel, table=True):
     step_order: Optional[int] = None
     gap_days: Optional[int] = None
     active: bool = True
-    created_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class Contact(SQLModel, table=True):
@@ -65,7 +65,7 @@ class Contact(SQLModel, table=True):
     campaign_id: Optional[int] = Field(default=None, foreign_key="campaigns.id")
     first_touch_template_id: Optional[int] = Field(default=None, foreign_key="templates.id")
     extra_info: dict = Field(default_factory=dict, sa_column=Column(JSON))
-    created_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class SendLog(SQLModel, table=True):
@@ -80,9 +80,9 @@ class SendLog(SQLModel, table=True):
     mailbox_id: Optional[int] = Field(default=None, foreign_key="mailboxes.id")
     mailbox_email: str = ""
     follow_up_number: int = 1
-    date_sent: datetime = Field(default_factory=utcnow)
+    date_sent: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime(timezone=True), nullable=False))
     replied: bool = False
-    reply_date: Optional[datetime] = None
+    reply_date: Optional[datetime] = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     interested: Optional[bool] = None
     trial_started: bool = False
     notes: str = ""

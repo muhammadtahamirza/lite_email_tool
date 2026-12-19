@@ -45,6 +45,8 @@
     <label style="margin:0">Campaign:</label>
     <select id="campaign-select" onchange="switchCampaign()"></select>
     <button class="secondary" style="margin:0; padding:6px 12px; font-size:12px" onclick="showCampaignModal()">+ New</button>
+    <button class="secondary" style="margin:0; padding:6px 12px; font-size:12px" onclick="editCampaignModal()">Edit</button>
+    <button class="secondary" style="margin:0; padding:6px 12px; font-size:12px; color:var(--bad)" onclick="deleteCurrentCampaign()">Delete</button>
   </div>
   <span id="auth-status" style="font-size:12px;color:var(--muted)"></span>
 </header>
@@ -95,6 +97,7 @@
       <div id="csv-msg"></div>
 
       <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--border)">
+        <div id="campaign-sheet-info" style="font-size:12px;color:var(--text);margin-bottom:8px"></div>
         <p style="font-size:13px;color:var(--muted)">Or pull new leads directly from your connected Google Sheet (only new rows, matched by email — safe to click anytime).</p>
         <button class="secondary" onclick="pullFromSheet()">Pull New Leads from Sheet</button>
         <div id="sheet-msg"></div>
@@ -105,7 +108,7 @@
 
   <div class="card">
     <h2>Templates</h2>
-    <table><thead><tr><th>Name</th><th>Kind</th><th>Step</th><th>Gap (days)</th><th>Active</th></tr></thead><tbody id="template-table"></tbody></table>
+    <table><thead><tr><th>Name</th><th>Kind</th><th>Step</th><th>Gap (days)</th><th>Status</th><th></th></tr></thead><tbody id="template-table"></tbody></table>
 
     <div class="row" style="margin-top:18px">
       <div style="flex:1">
@@ -137,7 +140,7 @@
 
 <div id="campaign-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.8); align-items:center; justify-content:center;">
   <div class="card" style="width:400px;">
-    <h2 style="margin-top:0">New Campaign</h2>
+    <h2 id="modal-title" style="margin-top:0">New Campaign</h2>
     <label>Campaign Name</label>
     <input id="c-name" placeholder="e.g. Med Spas 2026">
     <label>Google Sheet ID (optional, overrides global env var)</label>
@@ -145,7 +148,7 @@
     <label>Google Sheet Tab</label>
     <input id="c-sheet-tab" value="Sheet1">
     <div class="row" style="margin-top:16px;">
-      <button onclick="addCampaign()">Create Campaign</button>
+      <button onclick="submitCampaignForm()">Save Campaign</button>
       <button class="secondary" onclick="document.getElementById('campaign-modal').style.display='none'">Cancel</button>
     </div>
     <div id="c-msg"></div>
@@ -183,15 +186,17 @@ async function api(path, options = {}) {
 }
 
 let currentCampaignId = null;
+let allCampaignsList = [];
+let editingCampaignId = null;
 
 async function loadCampaigns() {
-  const campaigns = await api('/api/campaigns');
+  allCampaignsList = await api('/api/campaigns');
   const select = document.getElementById('campaign-select');
-  select.innerHTML = campaigns.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
-  
-  if (campaigns.length > 0) {
-    if (!currentCampaignId || !campaigns.find(c => c.id == currentCampaignId)) {
-      currentCampaignId = campaigns[0].id;
+  select.innerHTML = allCampaignsList.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+
+  if (allCampaignsList.length > 0) {
+    if (!currentCampaignId || !allCampaignsList.find(c => c.id == currentCampaignId)) {
+      currentCampaignId = allCampaignsList[0].id;
     }
     select.value = currentCampaignId;
     document.getElementById('main-content').style.display = 'grid';
@@ -210,16 +215,49 @@ function switchCampaign() {
 
 function refreshAll() {
   if(!currentCampaignId) return;
+  const c = allCampaignsList.find(x => x.id == currentCampaignId);
+  const infoEl = document.getElementById('campaign-sheet-info');
+  if (infoEl && c) {
+    infoEl.innerHTML = `Connected Sheet ID: <code>${c.google_sheet_id || 'None (CSV only)'}</code> &bull; Tab: <code>${c.google_sheet_tab || 'Sheet1'}</code>`;
+  }
   loadStats();
   loadMailboxes();
   loadTemplates();
 }
 
 function showCampaignModal() {
+  editingCampaignId = null;
+  document.getElementById('modal-title').innerText = 'New Campaign';
+  document.getElementById('c-name').value = '';
+  document.getElementById('c-sheet-id').value = '';
+  document.getElementById('c-sheet-tab').value = 'Sheet1';
+  document.getElementById('c-msg').innerHTML = '';
   document.getElementById('campaign-modal').style.display = 'flex';
 }
 
-async function addCampaign() {
+function editCampaignModal() {
+  if (!currentCampaignId) return;
+  const c = allCampaignsList.find(x => x.id == currentCampaignId);
+  if (!c) return;
+  editingCampaignId = c.id;
+  document.getElementById('modal-title').innerText = 'Edit Campaign';
+  document.getElementById('c-name').value = c.name;
+  document.getElementById('c-sheet-id').value = c.google_sheet_id || '';
+  document.getElementById('c-sheet-tab').value = c.google_sheet_tab || 'Sheet1';
+  document.getElementById('c-msg').innerHTML = '';
+  document.getElementById('campaign-modal').style.display = 'flex';
+}
+
+async function deleteCurrentCampaign() {
+  if (!currentCampaignId) return;
+  const c = allCampaignsList.find(x => x.id == currentCampaignId);
+  if (!confirm(`Delete campaign "${c ? c.name : currentCampaignId}"? Associated mailboxes and templates will be unlinked.`)) return;
+  await api(`/api/campaigns/${currentCampaignId}`, { method: 'DELETE' });
+  currentCampaignId = null;
+  loadCampaigns();
+}
+
+async function submitCampaignForm() {
   const payload = {
     name: document.getElementById('c-name').value.trim(),
     google_sheet_id: document.getElementById('c-sheet-id').value.trim(),
@@ -227,11 +265,13 @@ async function addCampaign() {
   };
   const msgEl = document.getElementById('c-msg');
   try {
-    await api('/api/campaigns', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    if (editingCampaignId) {
+      await api(`/api/campaigns/${editingCampaignId}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    } else {
+      const res = await api('/api/campaigns', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+      currentCampaignId = res.id;
+    }
     document.getElementById('campaign-modal').style.display = 'none';
-    document.getElementById('c-name').value = '';
-    document.getElementById('c-sheet-id').value = '';
-    document.getElementById('c-sheet-tab').value = 'Sheet1';
     loadCampaigns();
   } catch (e) {
     msgEl.innerHTML = `<div class="msg err">${e.message}</div>`;
@@ -260,9 +300,20 @@ async function loadMailboxes() {
     <tr>
       <td style="text-transform:capitalize">${m.provider}</td>
       <td>${m.email}</td>
-      <td><span class="badge ${m.verified ? 'good' : 'bad'}">${m.verified ? 'Verified' : 'Failed'}</span></td>
-      <td><button class="secondary" onclick="deleteMailbox(${m.id})">Remove</button></td>
+      <td>
+        <span class="badge ${m.verified ? 'good' : 'bad'}">${m.verified ? 'Verified' : 'Failed'}</span>
+        ${m.active ? '<span class="badge good" style="margin-left:4px">Active</span>' : '<span class="badge bad" style="margin-left:4px">Paused</span>'}
+      </td>
+      <td>
+        <button class="secondary" style="padding:4px 8px;font-size:11px" onclick="toggleMailboxActive(${m.id}, ${m.active})">${m.active ? 'Pause' : 'Activate'}</button>
+        <button class="secondary" style="padding:4px 8px;font-size:11px;color:var(--bad)" onclick="deleteMailbox(${m.id})">Remove</button>
+      </td>
     </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No mailboxes in this campaign yet</td></tr>';
+}
+
+async function toggleMailboxActive(id, currentActive) {
+  await api(`/api/mailboxes/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ active: !currentActive }) });
+  loadMailboxes();
 }
 
 async function addMailbox() {
@@ -294,9 +345,27 @@ async function loadTemplates() {
   const templates = allTemplates.filter(t => t.campaign_id == currentCampaignId);
   document.getElementById('template-table').innerHTML = templates.map(t => `
     <tr>
-      <td>${t.name}</td><td>${t.kind}</td><td>${t.step_order ?? '–'}</td><td>${t.gap_days ?? '–'}</td>
-      <td><span class="badge ${t.active ? 'good' : 'bad'}">${t.active ? 'Active' : 'Inactive'}</span></td>
-    </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No templates in this campaign yet</td></tr>';
+      <td><strong>${t.name}</strong></td>
+      <td>${t.kind}</td>
+      <td>${t.step_order ?? '–'}</td>
+      <td>${t.gap_days ?? '–'}</td>
+      <td><span class="badge ${t.active ? 'good' : 'bad'}">${t.active ? 'Active' : 'Paused'}</span></td>
+      <td>
+        <button class="secondary" style="padding:4px 8px;font-size:11px" onclick="toggleTemplateActive(${t.id}, ${t.active})">${t.active ? 'Pause' : 'Activate'}</button>
+        <button class="secondary" style="padding:4px 8px;font-size:11px;color:var(--bad)" onclick="deleteTemplate(${t.id})">Remove</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">No templates in this campaign yet</td></tr>';
+}
+
+async function toggleTemplateActive(id, currentActive) {
+  await api(`/api/templates/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ active: !currentActive }) });
+  loadTemplates();
+}
+
+async function deleteTemplate(id) {
+  if (!confirm('Remove this template?')) return;
+  await api(`/api/templates/${id}`, { method: 'DELETE' });
+  loadTemplates();
 }
 
 function toggleTemplateFields() {
