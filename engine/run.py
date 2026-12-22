@@ -7,15 +7,17 @@ and ENCRYPTION_KEY.
 
 COMMANDS
 --------
-python run.py check --days 1        # scan all mailboxes for replies
-python run.py run-daily --limit 80  # check -> followup -> send, in that order
+python run.py check --days 1                     # scan all mailboxes for replies
+python run.py send --campaign 1 --dry-run        # preview exact subject/body for campaign 1
+python run.py run-daily --limit 180              # check -> followup -> send -> push status
+python run.py run-daily --campaign 1 --limit 60  # run full cycle for one campaign only
 """
 
 import sys
 import os
 import re
 import argparse
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -24,21 +26,24 @@ load_dotenv()
 
 from sqlmodel import select
 from shared.db import init_db, get_session
-from shared.models import Mailbox, Contact, Template, SendLog
+from shared.models import Mailbox, Contact, Template, SendLog, Campaign
 from shared.crypto import decrypt_password
 from shared.utils import utcnow, ensure_utc
 import mailer
 import sheets_sync
 
 DAILY_SEND_CAP = int(os.getenv("DAILY_SEND_CAP", "80"))
+DEFAULT_CAMPAIGN_DAILY_LIMIT = int(os.getenv("DEFAULT_CAMPAIGN_DAILY_LIMIT", "75"))
+DEFAULT_MAILBOX_DAILY_LIMIT = int(os.getenv("DEFAULT_MAILBOX_DAILY_LIMIT", "20"))
 
 
-import re
-from shared.models import Campaign
-def cmd_push_status():
+def cmd_push_status(campaign_id=None):
 	init_db()
 	session = get_session()
-	campaigns = session.exec(select(Campaign).where(Campaign.active == True)).all()
+	query = select(Campaign).where(Campaign.active == True)
+	if campaign_id is not None:
+		query = query.where(Campaign.id == campaign_id)
+	campaigns = session.exec(query).all()
 	session.close()
 	for c in campaigns:
 		try:
@@ -46,9 +51,6 @@ def cmd_push_status():
 			print(f"Updated status for {updated} row(s) in Google Sheet for campaign '{c.name}'.")
 		except Exception as e:
 			print(f"Google Sheets status push failed for campaign '{c.name}' (continuing anyway): {e}")
-
-
-
 
 
 def _render(text, fields):
@@ -62,7 +64,7 @@ def _render(text, fields):
 		else:
 			key, fallback = tag_content, ""
 
-		key = key.strip()
+		key = key.strip().lower()
 		val = fields.get(key)
 
 		if val is not None and str(val).strip() != "":
@@ -72,9 +74,11 @@ def _render(text, fields):
 
 	return re.sub(r'\{\{(.*?)\}\}', match_handler, text)
 
+
 def _build_merge_fields(contact: Contact):
 	fields = {"business_name": contact.business_name}
-	fields.update(contact.extra_info or {})
+	for k, v in (contact.extra_info or {}).items():
+		fields[str(k).strip().lower()] = v
 	return fields
 
 
@@ -82,19 +86,46 @@ def _active_mailboxes(session):
 	return session.exec(select(Mailbox).where(Mailbox.active == True, Mailbox.verified == True)).all()
 
 
-def _mailbox_for_contact(mailboxes, contact):
-	"""Deterministic per-contact assignment — same contact always gets the
-	same mailbox for their whole thread, so a follow-up never appears to
-	come from a different sender mid-conversation."""
-	valid = [m for m in mailboxes if m.campaign_id == contact.campaign_id]
-	if not valid:
-		valid = mailboxes
-	return valid[contact.id % len(valid)]
-
-
 def _sent_today_count(session):
 	today_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
 	return len(session.exec(select(SendLog).where(SendLog.date_sent >= today_start)).all())
+
+
+def _sent_today_by_campaign(session, campaign_id):
+	today_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+	return len(session.exec(
+		select(SendLog)
+		.join(Contact, SendLog.contact_id == Contact.id)
+		.where(Contact.campaign_id == campaign_id, SendLog.date_sent >= today_start)
+	).all())
+
+
+def _sent_today_by_mailbox(session, mailbox_id: int) -> int:
+	today_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+	return len(session.exec(
+		select(SendLog).where(SendLog.mailbox_id == mailbox_id, SendLog.date_sent >= today_start)
+	).all())
+
+
+def _mailbox_for_contact(session, mailboxes, contact, ignore_limits=False):
+	"""Deterministic per-contact assignment — same contact always gets the
+	same mailbox for their whole thread. Skips any mailbox that has already
+	hit its daily_limit today (unless ignore_limits=True for dry-run)."""
+	valid = [m for m in mailboxes if m.campaign_id == contact.campaign_id]
+	if not valid:
+		valid = mailboxes
+
+	if ignore_limits:
+		return valid[contact.id % len(valid)]
+
+	available = [
+		m for m in valid
+		if _sent_today_by_mailbox(session, m.id) < (getattr(m, "daily_limit", None) or DEFAULT_MAILBOX_DAILY_LIMIT)
+	]
+	if not available:
+		return None
+
+	return available[contact.id % len(available)]
 
 
 def _followup_templates(session, campaign_id=None):
@@ -164,7 +195,8 @@ def cmd_check(days=1):
 		print("Pushing updated reply statuses to Google Sheet...")
 		cmd_push_status()
 
-def cmd_followup(limit=None, dry_run=False):
+
+def cmd_followup(limit=None, dry_run=False, campaign_id=None):
 	init_db()
 	session = get_session()
 	mailboxes = _active_mailboxes(session)
@@ -180,20 +212,32 @@ def cmd_followup(limit=None, dry_run=False):
 	sent_today = _sent_today_count(session)
 	cap = limit or DAILY_SEND_CAP
 	remaining = max(cap - sent_today, 0)
-	if remaining == 0:
+	if remaining == 0 and not dry_run:
 		print(f"Daily cap ({cap}) already reached today. Stopping.")
 		return
 
-	all_contacts = session.exec(select(Contact)).all()
-	print(f"Checking {len(all_contacts)} contacts for due follow-ups...")
+	query = select(Contact)
+	if campaign_id is not None:
+		query = query.where(Contact.campaign_id == campaign_id)
+	all_contacts = session.exec(query).all()
+
+	print(f"Checking {len(all_contacts)} contacts for due follow-ups" + (f" (campaign {campaign_id})" if campaign_id is not None else "") + "...")
 	if dry_run:
 		print("DRY RUN — no emails will actually be sent.\n")
 
 	sent_count = 0
 	for contact in all_contacts:
-		if sent_count >= remaining:
+		if not dry_run and sent_count >= remaining:
 			print(f"Reached remaining budget ({remaining}). Stopping.")
 			break
+		if dry_run and limit is not None and sent_count >= limit:
+			break
+
+		if not dry_run and contact.campaign_id:
+			campaign = session.get(Campaign, contact.campaign_id)
+			c_limit = (getattr(campaign, "daily_limit", None) or DEFAULT_CAMPAIGN_DAILY_LIMIT) if campaign else DEFAULT_CAMPAIGN_DAILY_LIMIT
+			if _sent_today_by_campaign(session, contact.campaign_id) >= c_limit:
+				continue
 
 		latest = session.exec(
 			select(SendLog).where(SendLog.contact_id == contact.id)
@@ -216,7 +260,10 @@ def cmd_followup(limit=None, dry_run=False):
 			continue
 
 		template = followup_templates[step_index]
-		mailbox = _mailbox_for_contact(mailboxes, contact)
+		mailbox = _mailbox_for_contact(session, mailboxes, contact, ignore_limits=dry_run)
+		if not mailbox:
+			print(f"  SKIP {contact.contact_email}: all mailboxes for campaign {contact.campaign_id} reached daily limit.")
+			continue
 
 		fields = _build_merge_fields(contact)
 		body = _render(template.body, fields)
@@ -230,11 +277,13 @@ def cmd_followup(limit=None, dry_run=False):
 		new_references = (f"{latest.references} " if latest.references else "") + (latest.message_id or "")
 		new_fup = latest.follow_up_number + 1
 
-
-
 		if dry_run:
-			print(f"  [DRY RUN] Would send '{template.name}' to {contact.business_name} "
-				f"<{contact.contact_email}> (msg #{new_fup}, {days_elapsed}d since last, threaded)")
+			action = "draft" if mailbox.provider == "gmail" else "send"
+			print(f"  [DRY RUN] Would {action} '{template.name}' to {contact.business_name} "
+				f"<{contact.contact_email}> via {mailbox.email} (msg #{new_fup}, {days_elapsed}d since last, threaded)")
+			print(f"    Subject: {subject}")
+			print(f"    Body:\n{body}\n")
+			print("-" * 50)
 		else:
 			try:
 				password = decrypt_password(mailbox.encrypted_password)
@@ -242,7 +291,8 @@ def cmd_followup(limit=None, dry_run=False):
 					mailbox.email, password, mailbox.from_name, contact.contact_email,
 					subject, body, in_reply_to=latest.message_id, references=new_references, provider=mailbox.provider
 				)
-				print(f"  Sent '{template.name}' to {contact.business_name} <{contact.contact_email}> (msg #{new_fup})")
+				action = "Drafted" if mailbox.provider == "gmail" else "Sent"
+				print(f"  {action} '{template.name}' to {contact.business_name} <{contact.contact_email}> (msg #{new_fup})")
 			except mailer.PermanentBounce as e:
 				print(f"  BOUNCED (permanent — will never retry) {contact.contact_email}: {e}")
 				log = SendLog(
@@ -274,10 +324,10 @@ def cmd_followup(limit=None, dry_run=False):
 			mailer.random_delay()
 
 	session.close()
-	print(f"\nDone. {sent_count} follow-up(s) {'previewed' if dry_run else 'sent and logged'}.")
+	print(f"\nDone. {sent_count} follow-up(s) {'previewed' if dry_run else 'processed and logged'}.")
 
 
-def cmd_send(limit=None, dry_run=False):
+def cmd_send(limit=None, dry_run=False, campaign_id=None):
 	init_db()
 	session = get_session()
 	mailboxes = _active_mailboxes(session)
@@ -293,23 +343,38 @@ def cmd_send(limit=None, dry_run=False):
 	sent_today = _sent_today_count(session)
 	cap = limit or DAILY_SEND_CAP
 	remaining = max(cap - sent_today, 0)
-	if remaining == 0:
+	if remaining == 0 and not dry_run:
 		print(f"Daily cap ({cap}) already reached today. Stopping.")
 		return
 
 	already_contacted_ids = {row for row in session.exec(select(SendLog.contact_id).distinct())}
-	all_contacts = session.exec(select(Contact)).all()
+	query = select(Contact)
+	if campaign_id is not None:
+		query = query.where(Contact.campaign_id == campaign_id)
+	all_contacts = session.exec(query).all()
 	pending = [c for c in all_contacts if c.id not in already_contacted_ids]
 
-	print(f"Daily cap: {cap} | Sent today: {sent_today} | Remaining: {remaining} | Pending new contacts: {len(pending)}")
+	print(
+		f"Daily cap: {cap} | Sent today: {sent_today} | Remaining: {remaining} | "
+		f"Pending new contacts: {len(pending)}"
+		+ (f" (campaign {campaign_id})" if campaign_id is not None else "")
+	)
 	if dry_run:
 		print("DRY RUN — no emails will actually be sent.\n")
 
 	sent_count = 0
 	for i, contact in enumerate(pending):
-		if sent_count >= remaining:
+		if not dry_run and sent_count >= remaining:
 			print(f"Reached remaining budget ({remaining}). Stopping.")
 			break
+		if dry_run and limit is not None and sent_count >= limit:
+			break
+
+		if not dry_run and contact.campaign_id:
+			campaign = session.get(Campaign, contact.campaign_id)
+			c_limit = (getattr(campaign, "daily_limit", None) or DEFAULT_CAMPAIGN_DAILY_LIMIT) if campaign else DEFAULT_CAMPAIGN_DAILY_LIMIT
+			if _sent_today_by_campaign(session, contact.campaign_id) >= c_limit:
+				continue
 
 		# Auto-rotate: if the contact wasn't assigned a specific template,
 		# round-robin across active first-touch templates for their campaign.
@@ -327,23 +392,29 @@ def cmd_send(limit=None, dry_run=False):
 			continue
 
 		fields = _build_merge_fields(contact)
-		mailbox = _mailbox_for_contact(mailboxes, contact)
+		mailbox = _mailbox_for_contact(session, mailboxes, contact, ignore_limits=dry_run)
+		if not mailbox:
+			print(f"  SKIP {contact.contact_email}: all mailboxes for campaign {contact.campaign_id} reached daily limit.")
+			continue
 
 		subject = _render(template.subject, fields)
 		body = _render(template.body, fields)
 
-
-
 		if dry_run:
-			print(f"  [DRY RUN] Would send '{template.name}' to {contact.business_name} "
-				f"<{contact.contact_email}> via {mailbox.email}")
+			action = "draft" if mailbox.provider == "gmail" else "send"
+			print(f"  [DRY RUN] Would {action} '{template.name}' to {contact.business_name} "
+				f"<{contact.contact_email}> via {mailbox.email} (campaign {contact.campaign_id})")
+			print(f"    Subject: {subject}")
+			print(f"    Body:\n{body}\n")
+			print("-" * 50)
 		else:
 			try:
 				password = decrypt_password(mailbox.encrypted_password)
 				msg_id = mailer.send_email(
 					mailbox.email, password, mailbox.from_name, contact.contact_email, subject, body, provider=mailbox.provider
 				)
-				print(f"  Sent '{template.name}' to {contact.business_name} <{contact.contact_email}> via {mailbox.email}")
+				action = "Drafted" if mailbox.provider == "gmail" else "Sent"
+				print(f"  {action} '{template.name}' to {contact.business_name} <{contact.contact_email}> via {mailbox.email}")
 			except mailer.PermanentBounce as e:
 				print(f"  BOUNCED (permanent — will never retry) {contact.contact_email}: {e}")
 				log = SendLog(
@@ -374,13 +445,16 @@ def cmd_send(limit=None, dry_run=False):
 			mailer.random_delay()
 
 	session.close()
-	print(f"\nDone. {sent_count} email(s) {'previewed' if dry_run else 'sent and logged'}.")
+	print(f"\nDone. {sent_count} email(s) {'previewed' if dry_run else 'processed and logged'}.")
 
 
-def cmd_pull_leads():
+def cmd_pull_leads(campaign_id=None):
 	init_db()
 	session = get_session()
-	campaigns = session.exec(select(Campaign).where(Campaign.active == True)).all()
+	query = select(Campaign).where(Campaign.active == True)
+	if campaign_id is not None:
+		query = query.where(Campaign.id == campaign_id)
+	campaigns = session.exec(query).all()
 	session.close()
 	for c in campaigns:
 		try:
@@ -390,9 +464,7 @@ def cmd_pull_leads():
 			print(f"Google Sheets pull failed for campaign '{c.name}' (continuing anyway): {e}")
 
 
-
-
-def cmd_run_daily(limit=None, check_days=1, dry_run=False):
+def cmd_run_daily(limit=None, check_days=1, dry_run=False, campaign_id=None):
 	"""Runs the full daily cycle in the safe order:
 	0. Pull any new leads from the Google Sheet (if configured)
 	1. Check replies FIRST (so anyone who just replied is marked before we
@@ -401,19 +473,19 @@ def cmd_run_daily(limit=None, check_days=1, dry_run=False):
 	3. Send new first-touch (fills whatever budget remains)
 	4. Push updated status back to the Sheet (if configured)"""
 	print("=== STEP 0/4: Pulling new leads from Google Sheet (if configured) ===")
-	cmd_pull_leads()
+	cmd_pull_leads(campaign_id=campaign_id)
 
 	print("\n=== STEP 1/4: Checking for replies (before sending anything) ===")
 	cmd_check(days=check_days)
 
 	print("\n=== STEP 2/4: Sending due follow-ups ===")
-	cmd_followup(limit=limit, dry_run=dry_run)
+	cmd_followup(limit=limit, dry_run=dry_run, campaign_id=campaign_id)
 
 	print("\n=== STEP 3/4: Sending new first-touch batch ===")
-	cmd_send(limit=limit, dry_run=dry_run)
+	cmd_send(limit=limit, dry_run=dry_run, campaign_id=campaign_id)
 
 	print("\n=== STEP 4/4: Pushing status back to Google Sheet (if configured) ===")
-	cmd_push_status()
+	cmd_push_status(campaign_id=campaign_id)
 
 
 def main():
@@ -426,30 +498,34 @@ def main():
 	p_followup = sub.add_parser("followup")
 	p_followup.add_argument("--limit", type=int, default=None)
 	p_followup.add_argument("--dry-run", action="store_true")
+	p_followup.add_argument("--campaign", type=int, default=None)
 
 	p_send = sub.add_parser("send")
 	p_send.add_argument("--limit", type=int, default=None)
 	p_send.add_argument("--dry-run", action="store_true")
+	p_send.add_argument("--campaign", type=int, default=None)
 
 	p_daily = sub.add_parser("run-daily")
 	p_daily.add_argument("--limit", type=int, default=None)
 	p_daily.add_argument("--check-days", type=int, default=1)
 	p_daily.add_argument("--dry-run", action="store_true")
+	p_daily.add_argument("--campaign", type=int, default=None)
 
 	p_pull = sub.add_parser("pull-leads", help="Pull new leads from Google Sheet only")
+	p_pull.add_argument("--campaign", type=int, default=None)
 
 	args = parser.parse_args()
 
 	if args.command == "check":
 		cmd_check(days=args.days)
 	elif args.command == "followup":
-		cmd_followup(limit=args.limit, dry_run=args.dry_run)
+		cmd_followup(limit=args.limit, dry_run=args.dry_run, campaign_id=args.campaign)
 	elif args.command == "send":
-		cmd_send(limit=args.limit, dry_run=args.dry_run)
+		cmd_send(limit=args.limit, dry_run=args.dry_run, campaign_id=args.campaign)
 	elif args.command == "run-daily":
-		cmd_run_daily(limit=args.limit, check_days=args.check_days, dry_run=args.dry_run)
+		cmd_run_daily(limit=args.limit, check_days=args.check_days, dry_run=args.dry_run, campaign_id=args.campaign)
 	elif args.command == "pull-leads":
-		cmd_pull_leads()
+		cmd_pull_leads(campaign_id=args.campaign)
 
 
 if __name__ == "__main__":
